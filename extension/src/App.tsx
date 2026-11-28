@@ -1102,11 +1102,11 @@ function Dashboard({
       // Save stale-while-revalidate cache for instant 0ms load next time!
       setStored("codestreak_cached_dash", JSON.stringify(dashRes));
 
-      // Update Chrome Extension Action Badge
+      // Toolbar badges have very little space; keep the full count without emoji.
       if (typeof chrome !== "undefined" && chrome.action && chrome.action.setBadgeText) {
-        const badgeText = dashRes.today_count > 0 ? `🔥${dashRes.current_streak}` : `${dashRes.current_streak}`;
-        chrome.action.setBadgeText({ text: badgeText });
+        chrome.action.setBadgeText({ text: `${dashRes.current_streak}` });
         chrome.action.setBadgeBackgroundColor({ color: dashRes.today_count > 0 ? "#10b981" : "#6366f1" });
+        chrome.action.setTitle({ title: `LeetStreak — ${dashRes.current_streak} day streak` });
       }
     } catch (err) {
       if (!isCurrentBoard(tab, sortMode, request)) return;
