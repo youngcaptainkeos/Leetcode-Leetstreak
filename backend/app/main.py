@@ -38,7 +38,8 @@ from .scheduler import start_scheduler, poll_all_users, poll_user
 from .leetcode_client import fetch_leetcode_user_data, fetch_today_daily_challenge_slug, fetch_problem_info, LeetCodeError
 from .point_calculator import recalculate_user_points
 from .reconciliation import current_account, stored_breakdown
-from .locked_scoring import credit_total
+from .locked_scoring import balance_totals
+from . import read_cache
 from .platforms import activity_counts, daily_counts, streak_dates, solve_url, verified_daily_counts
 from .codeforces_client import fetch_profile, CodeforcesError
 from .codeforces_sync import background_codeforces_sync, user_sync_lock
@@ -523,6 +524,10 @@ def get_dashboard(user_id: int, db: Session = Depends(get_db), actor: User = Dep
     require_visible_profile(actor, user)
 
     today = get_ist_today()
+    cache_key = read_cache.cache_key(db, "dashboard", actor.id, actor.session_version, user_id, today)
+    cached = read_cache.get(cache_key)
+    if cached is not None:
+        return cached
     week_start = get_current_week_start(today)
     month_start = get_current_month_start(today)
 
@@ -536,14 +541,13 @@ def get_dashboard(user_id: int, db: Session = Depends(get_db), actor: User = Dep
     activity = activity_counts(db, [user_id], today=today, verified=verified, since=today - timedelta(days=6))[user_id]
     last_7 = [DayCount(date=today - timedelta(days=i), problems_solved=activity.get(today - timedelta(days=i), 0)) for i in range(6, -1, -1)]
     cf_count, cf_points = db.query(func.count(Solve.id), func.coalesce(func.sum(Solve.points_earned), 0)).filter(Solve.user_id == user_id, Solve.platform == "codeforces").one()
-    cf_balance = db.query(AccountCredit).filter_by(user_id=user_id, platform="codeforces",
-        account_version=user.codeforces_account_version, kind="locked_balance").first()
-    if cf_balance and user.codeforces_username:
-        cf_points = credit_total(cf_balance)
+    cf_balance = balance_totals(db, [user_id]).get((user_id, user.codeforces_account_version))
+    if cf_balance is not None and user.codeforces_username:
+        cf_points = cf_balance
 
-    estimate = db.query(AccountCredit).filter_by(user_id=user.id, platform="leetcode", account_version=user.leetcode_account_version, kind="historical_base").first()
+    estimate = db.query(AccountCredit.points).filter_by(user_id=user.id, platform="leetcode", account_version=user.leetcode_account_version, kind="historical_base").first()
     needs_review = db.query(Solve.id).filter(Solve.user_id == user.id, Solve.score_components_state.in_(["legacy", "legacy_protected", "metadata_missing", "history_review"])).first() is not None
-    return DashboardResponse(
+    result = DashboardResponse(
         history_incomplete=user.leetcode_history_gap or db.query(Solve.id).filter(
             Solve.user_id == user.id, Solve.first_solve_verified.is_(False)).first() is not None,
         historical_base_points=float(estimate.points) if estimate else 0,
@@ -567,6 +571,7 @@ def get_dashboard(user_id: int, db: Session = Depends(get_db), actor: User = Dep
         global_leaderboard_enabled=user.show_global_leaderboard if actor.id == user_id else None,
         show_global_leaderboard=user.show_global_leaderboard if actor.id == user_id else None,
     )
+    return read_cache.put(cache_key, result)
 
 
 def _compute_leaderboard(
@@ -578,6 +583,11 @@ def _compute_leaderboard(
 ) -> LeaderboardResponse:
     users = [user for user in users if not user.is_reviewer]
     today = get_ist_today()
+    cache_key = read_cache.cache_key(db, "leaderboard", requester_id,
+                                    tuple(sorted(user.id for user in users)), sort_by, limit, today)
+    cached = read_cache.get(cache_key)
+    if cached is not None:
+        return cached
     week_start = get_current_week_start(today)
     days_in_week_so_far = (today - week_start).days + 1
     cutoff_today = get_ist_today_start()
@@ -600,11 +610,10 @@ def _compute_leaderboard(
     display_dates = streak_dates(db, user_ids, today=today, verified_counts=combined)
     cf_stats = {row[0]: (row[1], float(row[2])) for row in db.query(Solve.user_id, func.count(Solve.id), func.coalesce(func.sum(Solve.points_earned), 0)).filter(Solve.user_id.in_(user_ids), Solve.platform == "codeforces").group_by(Solve.user_id).all()}
     by_id = {user.id: user for user in users}
-    for balance in db.query(AccountCredit).filter(AccountCredit.user_id.in_(user_ids),
-            AccountCredit.platform == "codeforces", AccountCredit.kind == "locked_balance").all():
-        owner = by_id[balance.user_id]
-        if owner.codeforces_username and balance.account_version == owner.codeforces_account_version:
-            cf_stats[owner.id] = (cf_stats.get(owner.id, (0, 0))[0], float(credit_total(balance)))
+    for (owner_id, version), total in balance_totals(db, user_ids).items():
+        owner = by_id[owner_id]
+        if owner.codeforces_username and version == owner.codeforces_account_version:
+            cf_stats[owner.id] = (cf_stats.get(owner.id, (0, 0))[0], float(total))
 
     raw = []
     for user in users:
@@ -685,7 +694,8 @@ def _compute_leaderboard(
                         top_entries.append(entries[p_i])
         entries = top_entries
 
-    return LeaderboardResponse(week_start=week_start, week_end=today, total_users=total_users, entries=entries)
+    return read_cache.put(cache_key, LeaderboardResponse(
+        week_start=week_start, week_end=today, total_users=total_users, entries=entries))
 
 
 @app.get("/api/leaderboard", response_model=LeaderboardResponse)

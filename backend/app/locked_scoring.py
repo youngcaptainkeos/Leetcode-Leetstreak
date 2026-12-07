@@ -5,6 +5,7 @@ are private evidence, never client input. Changing a linked account clears its
 AccountCredit rows; another platform's opening balance is unaffected.
 """
 from decimal import Decimal
+from sqlalchemy import literal_column
 
 from .models import AccountCredit
 from .scoring import number, rounded
@@ -17,6 +18,23 @@ def credit_total(credit):
     return rounded(number(credit.points)
                    + sum(map(Decimal, state["paid"].values()), Decimal(0))
                    + sum(map(Decimal, state["reward_credit"].values()), Decimal(0)))
+
+
+def balance_totals(db, user_ids, *, platform="codeforces"):
+    """Return numeric balances without transferring per-question JSON to the API."""
+    if not user_ids:
+        return {}
+    if db.get_bind().dialect.name == "postgresql":
+        parts = [f"coalesce((select sum(value::numeric) from json_each_text(account_credits.input_snapshot -> '{key}')), 0)"
+                 for key in ("paid", "reward_credit")]
+    else:
+        parts = [f"coalesce((select sum(cast(value as numeric)) from json_each(account_credits.input_snapshot, '$.{key}')), 0)"
+                 for key in ("paid", "reward_credit")]
+    total = literal_column("round(account_credits.points + " + " + ".join(parts) + ", 4)").label("total")
+    rows = db.query(AccountCredit.user_id, AccountCredit.account_version, total).filter(
+        AccountCredit.user_id.in_(user_ids), AccountCredit.platform == platform,
+        AccountCredit.kind == "locked_balance")
+    return {(row.user_id, row.account_version): rounded(Decimal(str(row.total))) for row in rows}
 
 
 def snapshot_matches(user, payload, platform):

@@ -17,7 +17,7 @@ from .leetcode_client import fetch_leetcode_user_data, fetch_today_daily_challen
 from .point_calculator import recalculate_user_points
 from .contest_ratings import refresh_zerotrac_dataset
 from .codeforces_sync import sync_codeforces_user
-from .tracking import ProviderAcceptance, capture_score_baseline, ingest_acceptances, validate_acceptances
+from .tracking import ProviderAcceptance, ensure_score_baseline, ingest_acceptances, validate_acceptances
 from .timekeeping import utc_now, ist_date
 from .sync_context import SyncOwnershipLost, lock_attempt, checkpoint
 
@@ -177,7 +177,7 @@ def _persist_leetcode_snapshot(bind, *, user_id, handle, account_version,
             db.rollback()
             return None
         job = lock_attempt(db, user, attempt)
-        capture_score_baseline(db, user_id)
+        ensure_score_baseline(db, user_id)
         diffs = data.get("difficulty_counts") or {}
         counts_changed = any(getattr(user, attr) != diffs.get(kind, 0)
             for attr, kind in (("easy_count", "Easy"), ("medium_count", "Medium"), ("hard_count", "Hard")))
@@ -221,7 +221,9 @@ def _persist_leetcode_snapshot(bind, *, user_id, handle, account_version,
         new_count = 0
         live_daily_solves = []
 
-        stored_solves = db.query(Solve).filter(Solve.user_id == user.id, Solve.platform == "leetcode").all()
+        relevant_slugs = {row["titleSlug"] for row in submissions} | set(problem_info)
+        stored_solves = db.query(Solve).filter(Solve.user_id == user.id, Solve.platform == "leetcode",
+                                              Solve.title_slug.in_(relevant_slugs)).all()
         existing_solves = {solve.title_slug for solve in stored_solves}
         current_solves = {solve.title_slug: solve for solve in stored_solves
             if solve.account_version == account_version and solve.source_handle

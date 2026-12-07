@@ -4,12 +4,13 @@ from time import perf_counter
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from .codeforces_client import fetch_accepted_history, CodeforcesError
 from .models import User, Solve, PlatformActivity, AcceptedSubmission, PointAward, AccountCredit
 from .point_calculator import recalculate_user_points
 from .sync_context import lock_attempt, checkpoint
-from .tracking import ProviderAcceptance, capture_score_baseline, ingest_acceptances, validate_acceptances
+from .tracking import ProviderAcceptance, ensure_score_baseline, ingest_acceptances, validate_acceptances
 
 logger = logging.getLogger("codestreak.codeforces")
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -60,7 +61,8 @@ async def sync_codeforces_user(db: Session, user: User, *, force=False, report=N
             if not full:
                 proved = {row.title_slug: row.first_solve_at for row in db.query(Solve).filter_by(
                     user_id=user_id, platform="codeforces", account_version=account_version,
-                    first_solve_verified=True).all() if row.first_solve_at is not None
+                    first_solve_verified=True).filter(
+                    Solve.title_slug.in_({row["slug"] for row in history})).all() if row.first_solve_at is not None
                     and row.source_handle and row.source_handle.casefold() == handle.casefold()}
                 # A recent window cannot establish the earliest AC for a newly
                 # discovered problem. Fetch complete public history instead of
@@ -125,12 +127,21 @@ def _persist_codeforces_history(bind, *, user_id, handle, account_version,
             user_id=user_id, platform="codeforces", account_version=account_version).filter(
             AcceptedSubmission.submission_id.in_({row.submission_id for row in evidence})).all()}
         new_evidence = any(row.submission_id not in known_events for row in evidence)
-        capture_score_baseline(db, user_id)
-        existing = {s.title_slug: s for s in db.query(Solve).filter(Solve.user_id == user_id, Solve.platform == "codeforces").all()}
+        ensure_score_baseline(db, user_id)
         incoming = {row["slug"]: row for row in history}
+        query = db.query(Solve).filter(Solve.user_id == user_id, Solve.platform == "codeforces")
+        if not full:
+            relevant = Solve.title_slug.in_(incoming)
+            if reconcile_missing:
+                # Retain the recent-window absence/rejudgement checks.
+                relevant = or_(relevant, Solve.solved_at >= datetime.fromtimestamp(since, timezone.utc).replace(tzinfo=None))
+            query = query.filter(relevant)
+        existing = {s.title_slug: s for s in query.all()}
+        history_changed = False
         added = 0
         for slug, solve in existing.items():
             if reconcile_missing and slug not in incoming and (full or solve.solved_at.replace(tzinfo=timezone.utc).timestamp() >= since):
+                history_changed = True
                 # Keep raw provider observations after a rejudgement. Revaluing
                 # explicit awards needs R3, not an implicit cascade deletion.
                 if db.query(PointAward.id).filter_by(solve_id=solve.id).first():
@@ -156,8 +167,11 @@ def _persist_codeforces_history(bind, *, user_id, handle, account_version,
             elif not full and solve.solved_at < solved_at:
                 # An older first AC is outside this incremental scan's window.
                 if row["rating"] is not None:
+                    history_changed |= solve.problem_rating != row["rating"]
                     solve.problem_rating = row["rating"]
                 continue
+            history_changed |= (solve.problem_rating != row["rating"] or solve.source_handle != handle
+                                or solve.solved_at != solved_at or solve.first_solve_at is None)
             solve.title = row["title"]
             solve.solved_at = solved_at
             solve.source_handle = handle
@@ -175,7 +189,7 @@ def _persist_codeforces_history(bind, *, user_id, handle, account_version,
                                      if proof_unavailable else None)
         opening_exists = db.query(AccountCredit.id).filter_by(user_id=user_id, platform="codeforces",
             account_version=account_version, kind="locked_balance").first() is not None
-        if added > 0 or new_evidence or full or not opening_exists or not previous_sync:
+        if added > 0 or new_evidence or history_changed or full or not opening_exists or not previous_sync:
             recalculate_user_points(user, db, revision_windows={"codeforces": previous_sync})
         else:
             logger.info("Codeforces incremental refresh user %d: no new accepted submissions; retained scoring ledger", user_id)

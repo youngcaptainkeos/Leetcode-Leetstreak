@@ -86,6 +86,13 @@ def capture_score_baseline(db: Session, user_id: int, *, snapshot_key: str | Non
     return snapshot
 
 
+def ensure_score_baseline(db: Session, user_id: int):
+    """Sync already holds the User lock; don't download an existing JSON snapshot."""
+    key = f"tracking-v1:{user_id}"
+    if db.query(ScoreSnapshot.id).filter_by(snapshot_key=key).first() is None:
+        capture_score_baseline(db, user_id)
+
+
 def record_acceptance(db: Session, user_id: int, *, platform: str, account_version: int,
                       submission_id: str, title_slug: str, accepted_at: datetime,
                       evidence_kind: str, first_solve_verified: bool = False) -> AcceptedSubmission:
@@ -181,7 +188,8 @@ def ingest_acceptances(db: Session, user_id: int, *, platform: str,
                 or (getattr(user, platform + "_username") or "").casefold() != expected_handle.casefold()):
             raise ValueError("The linked coding account changed during sync")
         solves = {solve.title_slug: solve for solve in db.query(Solve).filter_by(
-            user_id=user_id, platform=platform, account_version=account_version).all()
+            user_id=user_id, platform=platform, account_version=account_version).filter(
+            Solve.title_slug.in_({row.title_slug for row in submissions})).all()
             if not solve.source_handle or solve.source_handle.casefold() == expected_handle.casefold()}
         earliest = {}
         events = []
